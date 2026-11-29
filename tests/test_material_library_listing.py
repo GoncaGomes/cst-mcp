@@ -480,12 +480,13 @@ async def test_load_with_explicit_name_keeps_it_or_rejects_it(tmp_path) -> None:
 
     content = await materials.handle(
         "cst_load_material",
-        {"name": "Copper (annealed)", "library_name": "Copper (annealed)"},
+        {"name": "My (copper)", "library_name": "Copper (annealed)"},
         client,
     )
     text = content[0].text
-    assert "Invalid material name 'Copper (annealed)'" in text
+    assert "Invalid material name 'My (copper)'" in text
     assert "alphanumeric, underscore, space, dot, hyphen" in text
+    assert "Omit name to load it as 'Copper_annealed'." in text
 
 
 def test_load_material_schema_makes_name_optional() -> None:
