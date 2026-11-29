@@ -48,6 +48,8 @@ class FakeProject:
 
     def save(self, path: str = "") -> None:
         self.saves.append(path or None)
+        target = Path(path or self.path)
+        target.write_text(f"saved {len(self.saves)}", encoding="utf-8")
 
 
 def _client(tmp_path: Path) -> tuple[CSTClient, FakeProject]:
@@ -142,7 +144,7 @@ def test_save_is_refused_while_a_responsive_solver_runs(tmp_path) -> None:
 
 def test_idle_save_is_unchanged(tmp_path) -> None:
     client, project = _client(tmp_path)
-    assert client.save_project() == {"status": "saved", "path": project.path}
+    assert client.save_project() == {"status": "saved", "path": project.path, "verified": True}
     assert project.saves == [None]
 
 

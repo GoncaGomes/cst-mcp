@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -110,9 +111,8 @@ def test_time_domain_accuracy_stays_in_db() -> None:
 
 
 class FakeProject:
-    def __init__(self, filename: str, existing: set[str] | None = None) -> None:
+    def __init__(self, filename: str) -> None:
         self._filename = filename
-        self.existing = existing or set()
         self.calls: list[str | None] = []
         # Saving needs an idle solver (MCP 07).
         self.model3d = SimpleNamespace(is_solver_running=lambda **kw: False)
@@ -123,8 +123,9 @@ class FakeProject:
     def save(self, path: str = "") -> None:
         # Mirrors CST: an explicit existing path is refused (allow_overwrite=False).
         self.calls.append(path or None)
-        if path and path.lower() in self.existing:
+        if path and Path(path).exists():
             raise RuntimeError(f"Failed to save project. The given path already exists: {path}")
+        Path(path or self._filename).write_text(f"save {len(self.calls)}", encoding="utf-8")
 
 
 def _client(project: FakeProject) -> CSTClient:
@@ -135,62 +136,75 @@ def _client(project: FakeProject) -> CSTClient:
     return client
 
 
-CURRENT = r"C:\work\Vivaldi\vivaldi.cst"
+@pytest.fixture
+def current(tmp_path) -> str:
+    path = tmp_path / "Vivaldi" / "vivaldi.cst"
+    path.parent.mkdir()
+    path.write_text("created", encoding="utf-8")
+    return str(path)
 
 
 @pytest.mark.parametrize(
-    "path",
+    "variant",
     [
-        CURRENT,
-        r"c:\WORK\vivaldi\VIVALDI.CST",
-        "C:/work/Vivaldi/vivaldi.cst",
-        r"C:\work\Vivaldi\..\Vivaldi\vivaldi.cst",
-        None,
+        lambda p: p,
+        lambda p: p.upper(),
+        lambda p: p.replace("\\", "/"),
+        lambda p: str(Path(p).parent / ".." / "Vivaldi" / "vivaldi.cst"),
+        lambda p: None,
     ],
+    ids=["same", "case", "slashes", "dotdot", "none"],
 )
-def test_save_with_current_path_saves_in_place(path) -> None:
-    project = FakeProject(CURRENT, existing={CURRENT.lower()})
+def test_save_with_current_path_saves_in_place(current, variant) -> None:
+    project = FakeProject(current)
     client = _client(project)
-    result = client.save_project(path)
-    assert result == {"status": "saved", "path": CURRENT}
+    result = client.save_project(variant(current))
+    assert result == {"status": "saved", "path": current, "verified": True}
     assert project.calls == [None]
 
 
-def test_save_to_a_different_existing_path_still_fails() -> None:
-    other = r"C:\work\Other\other.cst"
-    project = FakeProject(CURRENT, existing={CURRENT.lower(), other.lower()})
+def test_save_to_a_different_existing_path_still_fails(current, tmp_path) -> None:
+    other = tmp_path / "other.cst"
+    other.write_text("another project", encoding="utf-8")
+    project = FakeProject(current)
     client = _client(project)
-    result = client.save_project(other)
+    result = client.save_project(str(other))
     assert result["status"] == "error"
     assert "already exists" in result["message"]
-    assert project.calls == [other]
-    assert client.project_path == CURRENT
+    assert project.calls == [str(other)]
+    assert client.project_path == current
 
 
-def test_save_as_new_path_updates_the_project_path() -> None:
-    new = r"C:\work\Copy\copy.cst"
-    project = FakeProject(CURRENT)
+def test_save_as_new_path_updates_the_project_path(current, tmp_path) -> None:
+    new = str(tmp_path / "copy.cst")
+    project = FakeProject(current)
     client = _client(project)
-    assert client.save_project(new) == {"status": "saved", "path": new}
+    assert client.save_project(new) == {"status": "saved", "path": new, "verified": True}
     assert project.calls == [new]
 
 
-def test_live_filename_wins_over_a_stale_cached_path() -> None:
-    project = FakeProject(CURRENT, existing={CURRENT.lower()})
+def test_live_filename_wins_over_a_stale_cached_path(current) -> None:
+    project = FakeProject(current)
     client = _client(project)
     client._project_path = r"C:\stale\requested.cst"
-    assert client.save_project(CURRENT)["path"] == CURRENT
+    assert client.save_project(current)["path"] == current
     assert project.calls == [None]
 
 
-def test_save_without_filename_support_uses_cached_path() -> None:
+def test_save_without_filename_support_uses_cached_path(current) -> None:
     project = SimpleNamespace(
         calls=[], model3d=SimpleNamespace(is_solver_running=lambda **kw: False)
     )
-    project.save = lambda path="": project.calls.append(path or None)
+
+    def save(path=""):
+        project.calls.append(path or None)
+        Path(current).write_text("saved", encoding="utf-8")
+
+    project.save = save
     client = CSTClient(CSTConfig(connect_mode="disabled"))
     client._de = object()
     client._project = project
-    client._project_path = CURRENT
-    assert client.save_project(CURRENT.lower()) == {"status": "saved", "path": CURRENT}
+    client._project_path = current
+    result = client.save_project(current.lower())
+    assert result == {"status": "saved", "path": current, "verified": True}
     assert project.calls == [None]
