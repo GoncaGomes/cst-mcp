@@ -14,6 +14,7 @@ import re
 import sys
 import time
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -449,8 +450,12 @@ class CSTSession:
             return blocked
         # The live filename is authoritative; the cached path covers fakes and older APIs.
         current = self._safe_filename(self._project) or self._project_path
+        save_as = bool(path and not self._same_path(path, current))
+        target = path if save_as else current
+        # CST can accept a save and write nothing (MCP 24), so the files are compared.
+        before = self._project_file_stamps(target)
         try:
-            if path and not self._same_path(path, current):
+            if save_as:
                 # Save As. CST refuses an existing destination (allow_overwrite=False),
                 # which protects files belonging to another project.
                 self._project.save(path)
@@ -461,9 +466,74 @@ class CSTSession:
                 self._project.save()
                 if current:
                     self._project_path = current
-            return {"status": "saved", "path": self._project_path}
         except Exception as exc:  # noqa: BLE001
             return {"status": "error", "message": str(exc)}
+        return self._verify_save(target, before, save_as=save_as)
+
+    @staticmethod
+    def _project_files(cst_path: str) -> list[Path]:
+        """The ``.cst`` file and the model history CST writes on every save."""
+        project = Path(cst_path)
+        return [project, project.parent / project.stem / "Model" / "3D" / "ModelHistory.json"]
+
+    @classmethod
+    def _project_file_stamps(cls, cst_path: str | None) -> dict[str, Any]:
+        """``{path: (mtime_ns, size) or None}`` or ``{"error": reason}``; never raises."""
+        if not cst_path:
+            return {"error": "the project path is unknown"}
+        stamps: dict[str, Any] = {}
+        for file in cls._project_files(cst_path):
+            try:
+                stat = file.stat()
+            except FileNotFoundError:
+                stamps[str(file)] = None
+            except OSError as exc:
+                return {"error": f"cannot read {file}: {exc}"}
+            else:
+                stamps[str(file)] = (stat.st_mtime_ns, stat.st_size)
+        return {"files": stamps}
+
+    def _verify_save(self, target: str | None, before: dict, *, save_as: bool) -> dict[str, Any]:
+        saved = {"status": "saved", "path": self._project_path}
+        after = self._project_file_stamps(target)
+        reason = before.get("error") or after.get("error")
+        if reason:
+            return {**saved, "verified": False, "unverified_reason": reason}
+
+        def when(stamp: tuple[int, int] | None) -> str | None:
+            if stamp is None:
+                return None
+            return datetime.fromtimestamp(stamp[0] / 1e9).isoformat(timespec="seconds")
+
+        cst_file = str(self._project_files(target)[0])
+        changed = [
+            f for f, stamp in after["files"].items() if stamp and stamp != before["files"][f]
+        ]
+        if after["files"][cst_file] is not None and (
+            changed if not save_as else cst_file in changed
+        ):
+            return {**saved, "verified": True}
+
+        files = [
+            {"path": f, "before": when(before["files"][f]), "after": when(stamp)}
+            for f, stamp in after["files"].items()
+        ]
+        name = Path(cst_file).name
+        if save_as:
+            problem = f"{name} was not written"
+        else:
+            problem = f"neither {name} nor its ModelHistory.json changed on disk"
+        return {
+            "status": "error",
+            "code": "save_not_written",
+            "message": (
+                f"CST reported the save, but the project file was not updated: {problem}. "
+                "The model may exist only in the open session: keep the project open and "
+                "do not report it as saved."
+            ),
+            "path": target,
+            "files": files,
+        }
 
     def close_project(self) -> dict[str, Any]:
         if self._project is not None:

@@ -88,7 +88,11 @@ TOOLS: list[Tool] = [
         description=(
             "Save the currently open CST project. Optionally provide a new path to 'Save As'. "
             "Refused with status 'busy' while a solver runs or its state is unknown, "
-            "since CST's save cannot be interrupted."
+            "since CST's save cannot be interrupted. A saved result has verified=true when "
+            "the project files on disk changed, or verified=false with unverified_reason when "
+            "they could not be read. If CST accepts the save but writes nothing, the result is "
+            "status 'error' with code 'save_not_written': keep the project open, because the "
+            "model is not on disk."
         ),
         inputSchema={
             "type": "object",
