@@ -194,7 +194,9 @@ TOOLS: list[Tool] = [
                         "Optional name for the material in the project. Letters, digits, "
                         "space, underscore, dot and hyphen, starting with a letter or "
                         "underscore; default: the library name with other characters "
-                        "replaced by '_' (e.g. 'Copper (annealed)' -> 'Copper_annealed')"
+                        "replaced by '_' (e.g. 'Copper (annealed)' -> 'Copper_annealed'). "
+                        "Passing the library name itself when it is not a valid name loads "
+                        "the default name and says so in 'note'"
                     ),
                 },
                 "library_name": {
@@ -350,7 +352,11 @@ TOOLS: list[Tool] = [
     ),
     Tool(
         name="cst_delete_material",
-        description="Delete a material from the current CST project.",
+        description=(
+            "Delete a material from the current CST project. A name that is not a valid "
+            "project material name (e.g. a library name such as 'Copper (annealed)') "
+            "returns an error with the project's material_names."
+        ),
         inputSchema={
             "type": "object",
             "properties": {
@@ -901,10 +907,23 @@ def _handle_create_anisotropic_material(args: dict, client: CSTClient) -> list[T
 def _handle_load_material(args: dict, client: CSTClient) -> list[TextContent]:
     library_name = args["library_name"]
     # An explicit name is validated as given: renaming a caller's choice would hide a
-    # mistake. Only an omitted name is derived from the library name.
+    # mistake. Only an omitted name is derived from the library name, and so is a name
+    # that merely repeats an invalid library name: that is not a choice (MCP 25).
     explicit = args.get("name") is not None
+    note = None
     if explicit:
-        mat_name = validate_name(args["name"], "material name")
+        try:
+            mat_name = validate_name(args["name"], "material name")
+        except ValidationError as exc:
+            derived = default_material_name(library_name)
+            if args["name"] != library_name:
+                raise ValidationError(f"{exc}. Omit name to load it as '{derived}'.") from exc
+            explicit = False
+            mat_name = derived
+            note = (
+                f"The library name '{library_name}' is not a valid project material name; "
+                f"the material was loaded as '{derived}'. Refer to it by that name."
+            )
     else:
         mat_name = default_material_name(library_name)
 
@@ -930,21 +949,24 @@ def _handle_load_material(args: dict, client: CSTClient) -> list[TextContent]:
 
     directory = library_directory(client.config.cst_path, library_path)
     result = client.execute_vba(vba)
+    payload = {
+        "tool": "cst_load_material",
+        "material": mat_name,
+        "name": mat_name,
+        "name_source": "argument" if explicit else "derived from library_name",
+        "library_name": library_name,
+        "library_directory": str(directory),
+        "library_cst_version": library_cst_version(directory),
+        "vba": vba,
+        **result,
+    }
+    if note:
+        payload["note"] = note
     return [
         TextContent(
             type="text",
             text=json.dumps(
-                {
-                    "tool": "cst_load_material",
-                    "material": mat_name,
-                    "name": mat_name,
-                    "name_source": "argument" if explicit else "derived from library_name",
-                    "library_name": library_name,
-                    "library_directory": str(directory),
-                    "library_cst_version": library_cst_version(directory),
-                    "vba": vba,
-                    **result,
-                },
+                payload,
                 indent=2,
             ),
         )
@@ -1181,7 +1203,31 @@ def _handle_get_material_info(args: dict) -> list[TextContent]:
 
 
 def _handle_delete_material(args: dict, client: CSTClient) -> list[TextContent]:
-    mat_name = validate_name(args["name"], "material name")
+    try:
+        mat_name = validate_name(args["name"], "material name")
+    except ValidationError as exc:
+        # No project material can carry an invalid name; list the ones that exist (MCP 25).
+        payload: dict = {
+            "tool": "cst_delete_material",
+            "status": "error",
+            "message": f"{exc}. No project material can have this name.",
+        }
+        readback = _get_project_materials({}, client)
+        if readback.get("status") == "ok":
+            names = readback["material_names"]
+            payload["material_names"] = names
+            derived = default_material_name(args["name"])
+            if args["name"] in names:
+                # Possible in a project built outside this server (e.g. in the CST GUI).
+                payload["message"] = (
+                    f"{exc}. The project has a material with this name, but "
+                    "cst_delete_material only deletes valid names."
+                )
+            elif derived in names:
+                payload["message"] += f" Did you mean '{derived}'?"
+        else:
+            payload["material_names_error"] = readback.get("message", "readback failed")
+        return [TextContent(type="text", text=json.dumps(payload, indent=2))]
 
     vba = VBABuilder("Material").call_with_args("Delete", mat_name).build()
 
